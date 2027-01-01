@@ -7,56 +7,59 @@ import re
 import time
 from urllib.parse import urlparse, parse_qs
 import qrcode
+import requests
 import streamlit as st
 from bs4 import BeautifulSoup
-from curl_cffi import requests as cffi_requests
 
-# --- CONFIGURATION ---
+# --- CONFIGURATION (Using the exact URL from your working gittinew.py) ---
 VERIFY_URL = "https://mineralsportal.jharkhand.gov.in/portal/epass/ViewPassDetailsNew.aspx"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}
 
-# -------- SCRAPER (Using curl_cffi to bypass WAF/TLS Fingerprinting) --------
+# --- READ PROXY FROM STREAMLIT SECRETS ---
+try:
+    PROXY_URL = st.secrets.get("PROXY_URL", "")
+except Exception:
+    PROXY_URL = ""
+
+# -------- CAPTCHA --------
+def fetch_captcha_value(session, proxies=None):
+    r = session.get(VERIFY_URL, headers=HEADERS, proxies=proxies, timeout=15)
+    soup = BeautifulSoup(r.text, "html.parser")
+    img = soup.find("img", {"id": "imgCaptcha"})
+    if not img:
+        raise Exception("Captcha image not found")
+    src = img["src"]
+    captcha = parse_qs(urlparse(src).query).get("Val", [""])[0]
+    return captcha, soup
+
+# -------- HIDDEN FIELDS --------
+def get_hidden_fields(soup):
+    data = {}
+    for tag in soup.find_all("input"):
+        name = tag.get("name")
+        if name:
+            data[name] = tag.get("value", "")
+    return data
+
+# -------- SCRAPER (UPDATED WITH PROXY & RETRIES) --------
 def scrape_data(challan, max_retries=3):
+    session = requests.Session()
+    # Configure proxy if it exists in secrets
+    proxies = {"http": PROXY_URL, "https": PROXY_URL} if PROXY_URL else None
+    
     for attempt in range(max_retries):
         try:
-            # 1. Fetch page using Chrome 120 impersonation (TLS + HTTP/2)
-            r = cffi_requests.get(VERIFY_URL, impersonate="chrome120", timeout=15)
-            r.raise_for_status()
-            soup = BeautifulSoup(r.text, "html.parser")
-            
-            # 2. Extract Captcha
-            img = soup.find("img", {"id": "imgCaptcha"})
-            if not img:
-                raise Exception("Captcha image not found. Portal layout changed.")
-            src = img["src"]
-            captcha = parse_qs(urlparse(src).query).get("Val", [""])[0]
-            
-            # 3. Extract Hidden Fields
-            hidden = {}
-            for tag in soup.find_all("input"):
-                name = tag.get("name")
-                if name:
-                    hidden[name] = tag.get("value", "")
-                    
+            captcha, soup = fetch_captcha_value(session, proxies)
+            hidden = get_hidden_fields(soup)
             payload = {
                 **hidden,
                 "txtPassNo": challan,
                 "txtCaptcha": captcha,
                 "btnSearch": "Search"
             }
-            
-            # Human-like delay between GET and POST
-            time.sleep(random.uniform(1.5, 3.5))
-            
-            # 4. Submit Form
-            r = cffi_requests.post(
-                VERIFY_URL, 
-                data=payload, 
-                impersonate="chrome120", 
-                timeout=15,
-                headers={"Referer": VERIFY_URL}
-            )
-            r.raise_for_status()
-            
+            r = session.post(VERIFY_URL, data=payload, headers=HEADERS, proxies=proxies, timeout=15)
             soup = BeautifulSoup(r.text, "html.parser")
             
             def get(tag_id):
@@ -75,13 +78,12 @@ def scrape_data(challan, max_retries=3):
             
             if not data["pass_no"]:
                 raise Exception("Challan not found or invalid captcha.")
-                
             return data
             
         except Exception as e:
             if attempt == max_retries - 1:
-                raise Exception(f"Blocked by server firewall after {max_retries} attempts.")
-            time.sleep(random.uniform(3.0, 6.0))
+                raise Exception(f"Failed after {max_retries} attempts. Check proxy or portal status. Error: {e}")
+            time.sleep(random.uniform(2.0, 4.0))
 
 # -------- WEB HELPERS --------
 def qty_number(q):
@@ -90,7 +92,8 @@ def qty_number(q):
 
 def split_datetime(dt):
     dt = dt.strip()
-    if not dt: return "", ""
+    if not dt:
+        return "", ""
     time_match = re.search(r"\d{1,2}:\d{2}(:\d{2})?\s*(AM|PM|am|pm)?", dt)
     if time_match:
         time_part = time_match.group().strip()
@@ -100,7 +103,10 @@ def split_datetime(dt):
 
 def create_qr_datauri(data, purchaser):
     qty = f"{qty_number(data['quantity']):.3f}"
-    text = "|".join([data["pass_no"], data["consigner"], data["location"], purchaser, qty, data["vehicle"], data["date"]])
+    text = "|".join([
+        data["pass_no"], data["consigner"], data["location"], purchaser,
+        qty, data["vehicle"], data["date"]
+    ])
     img = qrcode.make(text)
     buf = io.BytesIO()
     img.save(buf, format="PNG")
@@ -110,24 +116,38 @@ def create_qr_datauri(data, purchaser):
 def get_watermark_bg():
     for name in ("watermark.png", "watermark-1.png"):
         if os.path.exists(name):
-            with open(name, "rb") as f:
-                b64 = base64.b64encode(f.read()).decode()
+            b64 = base64.b64encode(open(name, "rb").read()).decode()
             return f"url('data:image/png;base64,{b64}')"
     return "none"
 
 def generate_page(data, purchaser, delivery, distance):
-    qty = qty_number(data["quantity"])
+    qty   = qty_number(data["quantity"])
     total = round(qty * 20, 2)
     dispatch_date, dispatch_time = split_datetime(data["date"])
+    
     qr_file = create_qr_datauri(data, purchaser)
     watermark_bg = get_watermark_bg()
-    pass_no, consigner, location, vehicle, validity = data["pass_no"], data["consigner"], data["location"], data["vehicle"], data["validity"]
+    pass_no   = data["pass_no"]
+    consigner = data["consigner"]
+    location  = data["location"]
+    vehicle   = data["vehicle"]
+    validity  = data["validity"]
     
-    watermark_content = "".join(f"<div>{pass_no}  {dispatch_date}  {vehicle}  {qty:.3f}</div><div>{dispatch_date} {dispatch_time}</div>" for _ in range(100))
+    watermark_content = "".join(
+        f"<div>{pass_no}  {dispatch_date}  {vehicle}  {qty:.3f}</div>"
+        f"<div>{dispatch_date} {dispatch_time}</div>"
+        for _ in range(100)
+    )
     ticker_content = ("0620420931|" + f"{pass_no}|{dispatch_date} {dispatch_time}|{qty:.3f}|") * 30
-    col_top_line = '<div style="position:absolute;top:10px;left:0;right:0;height:1.5px;background:#000;z-index:10;"></div>'
+    col_top_line    = '<div style="position:absolute;top:10px;left:0;right:0;height:1.5px;background:#000;z-index:10;"></div>'
     col_bottom_line = '<div style="position:absolute;bottom:0.2cm;left:0;right:0;height:1.5px;background:#000;z-index:10;"></div>'
-    cut_row_html = """<div style="flex-shrink:0;height:18px;display:flex;align-items:center;padding:0 4px;position:relative;z-index:10;"><span style="font-size:16px;line-height:1;transform:scaleX(3) scaleY(1);display:inline-block;margin-left:18px;">&#9986;</span><svg style="flex:1;height:4px;margin-left:4px;" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg"><line x1="0" y1="2" x2="100%" y2="2" stroke="#000" stroke-width="2" stroke-dasharray="6,3"/></svg></div>"""
+    cut_row_html = """
+    <div style="flex-shrink:0;height:18px;display:flex;align-items:center;padding:0 4px;position:relative;z-index:10;">
+      <span style="font-size:16px;line-height:1;transform:scaleX(3) scaleY(1);display:inline-block;margin-left:18px;">&#9986;</span>
+      <svg style="flex:1;height:4px;margin-left:4px;" preserveAspectRatio="none" xmlns="http://www.w3.org/2000/svg">
+        <line x1="0" y1="2" x2="100%" y2="2" stroke="#000" stroke-width="2" stroke-dasharray="6,3"/>
+      </svg>
+    </div>"""
     
     html = f"""
 <style>
@@ -170,7 +190,7 @@ body {{ background: #ccc; display: flex; justify-content: center; align-items: f
 .qr-box img {{ width: 110%; height: 110%; object-fit: contain; }}
 </style>
 <div class="page">
- <div class="url-bar">https://mineralsportal.jharkhand.gov.in/portal/epass/ePassDealerFormD.aspx?iSY5RFSnLZ0WXdF1H2UhEImUGDAxwvxR01yko&hellip;</div>
+ <div class="url-bar">https://mineralsportal.jharkhand.gov.in/portal/epass/ViewPassDetailsNew.aspx</div>
  <div class="sheet-area">
   <div class="big-rect">
    <div style="position:absolute;top:0;left:0;right:0;height:12px;z-index:10;overflow:hidden;white-space:nowrap;font-family:'Times New Roman',Times,serif;font-weight:normal;font-size:7px;color:#000;background:#fff;line-height:12px;padding-left:2px;">{ticker_content}</div>
@@ -250,17 +270,28 @@ body {{ background: #ccc; display: flex; justify-content: center; align-items: f
    <div style="position:absolute;bottom:0;left:0;right:0;height:12px;z-index:10;overflow:hidden;white-space:nowrap;font-family:'Times New Roman',Times,serif;font-weight:normal;font-size:7px;color:#000;background:#fff;line-height:12px;padding-left:2px;">{ticker_content}</div>
   </div>
  </div>
- <div style="width:100%;text-align:center;font-size:11px;color:#333;padding:3px 6px;border-top:1px solid #ddd;height:20px;line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;">https://mineralsportal.jharkhand.gov.in/portal/epass/ePassDealerFormD.aspx?iSY5RFSnLZ0WXdF1H2UhEImUGDAxwvxR01ykoRZr8qIk0mqv2WKVs</div>
+ <div style="width:100%;text-align:center;font-size:11px;color:#333;padding:3px 6px;border-top:1px solid #ddd;height:20px;line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;">https://mineralsportal.jharkhand.gov.in/portal/epass/ViewPassDetailsNew.aspx</div>
  </div>
 </div>"""
     return html
 
 def generate_full_html(pages):
-    wrapper = """<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>ePass Dealer Form</title></head><body style="margin:0;padding:0;background:#ccc;">"""
+    wrapper = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ePass Dealer Form - Jharkhand Minerals Portal</title>
+</head>
+<body style="margin:0;padding:0;background:#ccc;">
+"""
     for i, page in enumerate(pages):
         wrapper += page
-        if i < len(pages) - 1: wrapper += '\n<div style="page-break-after:always;"></div>\n'
-    wrapper += "\n</body>\n</html>"
+        if i < len(pages) - 1:
+            wrapper += '\n<div style="page-break-after:always;"></div>\n'
+    wrapper += """
+</body>
+</html>"""
     return wrapper
 
 # -------- STREAMLIT UI --------
@@ -268,8 +299,10 @@ st.set_page_config(page_title="Jharkhand ePass Receipt", page_icon="🧾", layou
 st.title("🧾 Jharkhand Mineral Transit Challan")
 st.caption("Enter challan number(s) → fetch details → download receipt.")
 
-try: pw_required = st.secrets.get("APP_PASSWORD", "")
-except Exception: pw_required = ""
+try:
+    pw_required = st.secrets.get("APP_PASSWORD", "")
+except Exception:
+    pw_required = ""
 
 if pw_required:
     if st.text_input("App password", type="password") != pw_required:
@@ -277,7 +310,7 @@ if pw_required:
         st.stop()
 
 with st.form("challan_form"):
-    raw = st.text_area("Challan Number(s)", placeholder="e.g. EPASS/2026/12345", height=80)
+    raw = st.text_area("Challan Number(s)", placeholder="e.g. EPASS/2026/12345, EPASS/2026/12346", height=80)
     c1, c2 = st.columns(2)
     purchaser = c1.text_area("Purchaser full address", height=100)
     delivery = c2.text_area("Place of delivery", height=100)
@@ -288,11 +321,16 @@ with st.form("challan_form"):
 
 if submitted:
     challans = [c.strip() for c in raw.replace("\n", ",").split(",") if c.strip()]
-    if not challans: st.warning("Please enter at least one challan number."); st.stop()
-    if not purchaser.strip() or not delivery.strip(): st.warning("Please fill purchaser address and place of delivery."); st.stop()
+    if not challans:
+        st.warning("Please enter at least one challan number.")
+        st.stop()
+    if not purchaser.strip() or not delivery.strip():
+        st.warning("Please fill purchaser address and place of delivery.")
+        st.stop()
         
     progress = st.progress(0, text="Fetching...")
-    rows, pages = [], []
+    rows = []
+    pages = []
     prev_consigner = None
     distance = str(random.randint(min_dist, max_dist))
     
@@ -304,7 +342,12 @@ if submitted:
                 distance = str(random.randint(min_dist, max_dist))
             prev_consigner = data["consigner"]
             pages.append(generate_page(data, purchaser, delivery, distance))
-            rows.append({"Challan": ch, "Status": "OK", "Vehicle": data["vehicle"], "Quantity": data["quantity"], "Distance (KM)": distance})
+            rows.append({
+                "Challan": ch, "Status": "OK",
+                "Vehicle": data["vehicle"],
+                "Quantity": data["quantity"],
+                "Distance (KM)": distance,
+            })
         except Exception as e:
             rows.append({"Challan": ch, "Status": f"FAILED: {e}"})
             
@@ -313,10 +356,18 @@ if submitted:
     
     ok = [r for r in rows if r["Status"] == "OK"]
     failed = [r for r in rows if r["Status"] != "OK"]
-    if failed: st.warning(f"{len(failed)} challan(s) failed - see table above.")
+    
+    if failed:
+        st.warning(f"{len(failed)} challan(s) failed - see table above.")
         
     if ok:
         full_html = generate_full_html(pages)
-        st.download_button("⬇️ Download Receipts (HTML - open & Print to PDF)", data=full_html, file_name="receipts.html", mime="text/html", use_container_width=True)
+        st.download_button(
+            "⬇️ Download Receipts (HTML - open & Print to PDF)",
+            data=full_html,
+            file_name="receipts.html",
+            mime="text/html",
+            use_container_width=True,
+        )
         st.caption("Tip: open the downloaded file in Safari -> Share -> Print -> 'Save as PDF'. Print settings: A4 Portrait, Margins: None, Background graphics: ON.")
         st.success(f"{len(ok)} receipt(s) ready.")
