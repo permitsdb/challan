@@ -54,7 +54,6 @@ def get_hidden_fields(soup):
 # -------- SCRAPER --------
 def scrape_data(challan, max_retries=3):
     session = requests.Session()
-    # Initial random delay to mimic human behavior
     time.sleep(random.uniform(0.8, 2.0))
     
     for attempt in range(max_retries):
@@ -69,7 +68,6 @@ def scrape_data(challan, max_retries=3):
                 "btnSearch": "Search"
             }
             
-            # Add Referer to POST request to look more legitimate
             post_headers = HEADERS.copy()
             post_headers["Referer"] = VERIFY_URL
             
@@ -100,10 +98,8 @@ def scrape_data(challan, max_retries=3):
         except (requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError, ConnectionResetError, requests.exceptions.Timeout) as e:
             if attempt == max_retries - 1:
                 raise Exception(f"Connection reset by server after {max_retries} attempts. The portal may be temporarily overloaded or blocking automated access.")
-            # Wait longer before retrying
             time.sleep(random.uniform(2.5, 5.0))
         except Exception as e:
-            # For non-network errors, fail immediately
             raise Exception(str(e))
 
 # -------- WEB HELPERS --------
@@ -432,4 +428,138 @@ body {{ background: #ccc; display: flex; justify-content: center; align-items: f
        <div class="u-normal">I/We here by declare that the above statements are correct and complete to the best of my/our Knowledge and belief.</div>
        <div class="u-field-row" style="justify-content:space-between"><div>Seal of Competent Officer</div><div>Signature Of Dealer</div></div>
        <div class="u-field-row" style="align-items:flex-end">
-       
+        <div style="flex-shrink:0;line-height:1.4">Challan Valid<br>Upto</div>
+        <div class="u-field-val1" style="flex:1;margin-left:4px">{validity}<div class="u-dash-line"></div></div>
+        <div style="flex-shrink:0;padding:0 4px">Printed on</div>
+        <div class="u-field-val1" style="flex:1">{dispatch_date} {dispatch_time}<div class="u-dash-line"></div></div>
+       </div>
+      </div>
+     </div>
+    </div>
+    {cut_row_html}
+    <div class="h-divider"></div>
+    <div class="section-lower">
+     <div class="box-inner-wrap">
+      <div class="lower-content">
+       <table class="lower-table" style="margin-top:14px;">
+        <tr class="title-row"><th colspan="4">RESULT OF CHECKING IN ROUTE</th></tr>
+        <tr>
+         <td style="width:32%">Designation and Head Quaters of the authority by whom the transport of the mineral was checked.</td>
+         <td style="width:16%">Description of mineral</td>
+         <td style="width:22%">Quantity of the Mineral actually transported</td>
+         <td style="width:30%">Dated signature of the authority mentioned in column-1 and place of checking.</td>
+        </tr>
+        <tr class="empty-row"><td></td><td></td><td></td><td></td></tr>
+       </table>
+       <div class="lower-notes">
+        <div class="note1" style="padding-left:12px;">Note- (1) Separate form should be used for each consignment</div>
+        <div class="note2">(2) (a) In case of transport accross or byond check post a copy of the from should accompany the consignment.</div>
+       </div>
+      </div>
+     </div>
+    </div>
+   </div>
+   <div style="position:absolute;bottom:0;left:0;right:0;height:12px;z-index:10;overflow:hidden;white-space:nowrap;font-family:'Times New Roman',Times,serif;font-weight:normal;font-size:7px;color:#000;background:#fff;line-height:12px;padding-left:2px;">{ticker_content}</div>
+  </div>
+ </div>
+ <div style="width:100%;text-align:center;font-size:11px;color:#333;padding:3px 6px;border-top:1px solid #ddd;height:20px;line-height:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex-shrink:0;">
+  https://mineralsportal.jharkhand.gov.in/portal/epass/ePassDealerFormD.aspx?iSY5RFSnLZ0WXdF1H2UhEImUGDAxwvxR01ykoRZr8qIk0mqv2WKVs
+ </div>
+</div>
+"""
+    return html
+
+def generate_full_html(pages):
+    wrapper = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ePass Dealer Form - Jharkhand Minerals Portal</title>
+</head>
+<body style="margin:0;padding:0;background:#ccc;">
+"""
+    for i, page in enumerate(pages):
+        wrapper += page
+        if i < len(pages) - 1:
+            wrapper += '\n<div style="page-break-after:always;"></div>\n'
+    wrapper += "\n</body>\n</html>"
+    return wrapper
+
+# -------- STREAMLIT UI --------
+st.set_page_config(page_title="Jharkhand ePass Receipt", page_icon="🧾", layout="centered")
+st.title("🧾 Jharkhand Mineral Transit Challan")
+st.caption("Enter challan number(s) → fetch details from mineralsportal.jharkhand.gov.in → download receipt.")
+
+try:
+    pw_required = st.secrets.get("APP_PASSWORD", "")
+except Exception:
+    pw_required = ""
+
+if pw_required:
+    if st.text_input("App password", type="password") != pw_required:
+        st.info("Enter the password to continue.")
+        st.stop()
+
+with st.form("challan_form"):
+    raw = st.text_area("Challan Number(s)", placeholder="e.g. EPASS/2026/12345, EPASS/2026/12346", height=80)
+    c1, c2 = st.columns(2)
+    purchaser = c1.text_area("Purchaser full address", height=100)
+    delivery = c2.text_area("Place of delivery", height=100)
+    d1, d2 = st.columns(2)
+    min_dist = d1.number_input("Min distance (KM)", 1, 500, 10)
+    max_dist = d2.number_input("Max distance (KM)", 1, 500, 50)
+    submitted = st.form_submit_button("Generate Receipt(s)", use_container_width=True)
+
+if submitted:
+    challans = [c.strip() for c in raw.replace("\n", ",").split(",") if c.strip()]
+    if not challans:
+        st.warning("Please enter at least one challan number.")
+        st.stop()
+    if not purchaser.strip() or not delivery.strip():
+        st.warning("Please fill purchaser address and place of delivery.")
+        st.stop()
+        
+    progress = st.progress(0, text="Fetching...")
+    rows = []
+    pages = []
+    prev_consigner = None
+    distance = str(random.randint(min_dist, max_dist))
+    
+    for i, ch in enumerate(challans):
+        progress.progress((i) / len(challans), text=f"Fetching {ch} ...")
+        try:
+            data = scrape_data(ch)
+            if prev_consigner is not None and data["consigner"] != prev_consigner:
+                distance = str(random.randint(min_dist, max_dist))
+            prev_consigner = data["consigner"]
+            pages.append(generate_page(data, purchaser, delivery, distance))
+            rows.append({
+                "Challan": ch, "Status": "OK",
+                "Vehicle": data["vehicle"],
+                "Quantity": data["quantity"],
+                "Distance (KM)": distance,
+            })
+        except Exception as e:
+            rows.append({"Challan": ch, "Status": f"FAILED: {e}"})
+            
+    progress.progress(1.0, text="Done")
+    st.dataframe(rows, use_container_width=True, hide_index=True)
+    
+    ok = [r for r in rows if r["Status"] == "OK"]
+    failed = [r for r in rows if r["Status"] != "OK"]
+    
+    if failed:
+        st.warning(f"{len(failed)} challan(s) failed - see table above.")
+        
+    if ok:
+        full_html = generate_full_html(pages)
+        st.download_button(
+            "⬇️ Download Receipts (HTML - open & Print to PDF)",
+            data=full_html,
+            file_name="receipts.html",
+            mime="text/html",
+            use_container_width=True,
+        )
+        st.caption("Tip: open the downloaded file in Safari -> Share -> Print -> 'Save as PDF'. Print settings: A4 Portrait, Margins: None, Background graphics: ON.")
+        st.success(f"{len(ok)} receipt(s) ready.")
