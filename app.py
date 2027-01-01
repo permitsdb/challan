@@ -12,7 +12,7 @@ from bs4 import BeautifulSoup
 from curl_cffi import requests as cffi_requests
 
 # --- CONFIGURATION ---
-VERIFY_URL = "https://mineralsportal.jharkhand.gov.in/portal/epass/ePassDealerFormD.aspx"
+VERIFY_URL = "https://mineralsportal.jharkhand.gov.in/portal/epass/ViewPassDetailsNew.aspx"
 
 # -------- SCRAPER (Using curl_cffi to bypass WAF/TLS Fingerprinting) --------
 def scrape_data(challan, max_retries=3):
